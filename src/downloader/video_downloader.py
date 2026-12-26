@@ -45,9 +45,8 @@ class VideoDownloader:
                 yield ydl
 
     def _base_ydl_opts(self) -> dict:
-        """Return base yt-dlp options with SSL and JS runtime fixes."""
+        """Return base yt-dlp options with the JS runtime fix."""
         opts = {
-            'nocheckcertificate': True,
             # A video link copied from inside a playlist (watch?v=...&list=...) means that one
             # video; without this yt-dlp fetches the whole playlist under a single file name
             'noplaylist': True,

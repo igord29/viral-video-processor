@@ -190,7 +190,9 @@ def get_video_info():
         
         if not url:
             return jsonify({'error': 'URL is required'}), 400
-        
+        if not is_allowed_url(url):
+            return jsonify({'error': UNSUPPORTED_LINK_ERROR}), 400
+
         downloader = VideoDownloader()
         info = downloader.get_video_info(url)
         
@@ -232,7 +234,9 @@ def download_video():
         
         if not url:
             return jsonify({'error': 'URL is required'}), 400
-        
+        if not is_allowed_url(url):
+            return jsonify({'error': UNSUPPORTED_LINK_ERROR}), 400
+
         # Initialize status
         processing_status[task_id] = {
             'status': 'downloading',
@@ -295,6 +299,26 @@ def extract_urls(text: str) -> list:
     return urls
 
 
+# The only sites this server will fetch from. Without this, anyone who can reach the app could
+# make it request any address, including ones inside the hosting network.
+ALLOWED_SITES = ('youtube.com', 'youtu.be', 'youtube-nocookie.com', 'tiktok.com', 'twitch.tv')
+UNSUPPORTED_LINK_ERROR = 'Only YouTube, TikTok and Twitch links are supported.'
+
+
+def is_allowed_url(url) -> bool:
+    """True for an http(s) link to one of ALLOWED_SITES or a subdomain of one."""
+    # Backslashes and control characters are read differently by different URL parsers
+    if not isinstance(url, str) or '\\' in url or any(ord(c) <= 32 for c in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or '').rstrip('.').lower()
+    except ValueError:
+        return False
+    return parsed.scheme in ('http', 'https') and any(host == site or host.endswith('.' + site)
+                                                      for site in ALLOWED_SITES)
+
+
 def is_youtube_url(url: str) -> bool:
     host = (urlparse(url).hostname or '').lower()
     return host == 'youtu.be' or any(host == site or host.endswith('.' + site)
@@ -347,6 +371,10 @@ def download_batch():
         urls = extract_urls(str(text))
         if not urls:
             return jsonify({'error': 'No links found. Paste one video link per line.'}), 400
+        unsupported = [url for url in urls if not is_allowed_url(url)]
+        if unsupported:
+            return jsonify({'error': f'{UNSUPPORTED_LINK_ERROR} Remove these and try again: '
+                                     + ', '.join(unsupported[:5])}), 400
         if len(urls) > Config.MAX_BATCH_URLS:
             return jsonify({'error': f'That is {len(urls)} links and the limit is {Config.MAX_BATCH_URLS} at a time. '
                                      'Remove some and send the rest as a second list.'}), 400

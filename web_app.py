@@ -7,13 +7,22 @@ Beautiful web UI for downloading, analyzing, and processing viral videos.
 
 import os
 import json
+import re
+import tempfile
+import time
+import uuid
+import zipfile
 from pathlib import Path
+from urllib.parse import urlparse
 from flask import Flask, render_template, request, jsonify, send_file, url_for
+from werkzeug.security import safe_join
 from werkzeug.utils import secure_filename
 import threading
 from datetime import datetime
 
 from src.downloader import VideoDownloader, BatchVideoDownloader
+from src.downloader.youtube_access import (describe_download_error, cookies_configured, tooling_summary,
+                                           is_bot_check)
 from src.transcription import WhisperTranscriber
 from src.analysis import EngagementAnalyzer, AudioAnalyzer
 from src.utils import Config, console
@@ -48,10 +57,15 @@ def inject_static_version():
 # Store processing status
 processing_status = {}
 analysis_results = {}
+# Lists started from "Download Multiple Videos", by batch ID
+batch_status = {}
+
+# Pause between the videos of one list, to stay clear of YouTube's rate limits
+BATCH_PAUSE_SECONDS = 1
 
 # Create analysis results directory
-ANALYSIS_RESULTS_PATH = Path('analysis_results')
-ANALYSIS_RESULTS_PATH.mkdir(exist_ok=True)
+ANALYSIS_RESULTS_PATH = Config.ANALYSIS_RESULTS_PATH
+ANALYSIS_RESULTS_PATH.mkdir(parents=True, exist_ok=True)
 
 
 def save_analysis_results(task_id: str, data: dict, video_path: str):
@@ -132,7 +146,7 @@ def index():
 @app.route('/download')
 def download_page():
     """Video download page."""
-    return render_template('download.html')
+    return render_template('download.html', max_batch_urls=Config.MAX_BATCH_URLS)
 
 
 @app.route('/analyze')
@@ -181,7 +195,7 @@ def get_video_info():
         info = downloader.get_video_info(url)
         
         if not info:
-            return jsonify({'error': 'Failed to fetch video info. Please check the URL and try again.'}), 400
+            return jsonify({'error': describe_download_error(downloader.last_error)}), 400
         
         return jsonify({
             'success': True,
@@ -245,7 +259,7 @@ def download_video():
                     processing_status[task_id] = {
                         'status': 'error',
                         'progress': 0,
-                        'message': 'Download failed'
+                        'message': describe_download_error(downloader.last_error) if downloader.last_error else 'Download failed'
                     }
             except Exception as e:
                 processing_status[task_id] = {
@@ -266,6 +280,110 @@ def download_video():
         })
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+
+_URL_PATTERN = re.compile(r'https?://[^\s,<>"\']+')
+
+
+def extract_urls(text: str) -> list:
+    """Pull the links out of pasted text (one per line, or separated by spaces or commas), without repeats."""
+    urls = []
+    for match in _URL_PATTERN.findall(text or ''):
+        url = match.rstrip('.;)')
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
+def is_youtube_url(url: str) -> bool:
+    host = (urlparse(url).hostname or '').lower()
+    return host == 'youtu.be' or any(host == site or host.endswith('.' + site)
+                                     for site in ('youtube.com', 'youtube-nocookie.com'))
+
+
+def run_batch(batch_id: str):
+    """Download a batch's videos one after another, recording the outcome of each."""
+    batch = batch_status[batch_id]
+    downloader = VideoDownloader()
+    # Set once YouTube refuses this server: the rest of the YouTube links would fail the same
+    # way, and asking again and again while blocked only makes the block last longer
+    blocked_message = None
+
+    for position, item in enumerate(batch['items']):
+        if blocked_message and is_youtube_url(item['url']):
+            item.update(status='error', message=blocked_message)
+            continue
+        if position:
+            time.sleep(BATCH_PAUSE_SECONDS)
+
+        item['status'] = 'downloading'
+        try:
+            info = downloader.get_video_info(item['url'])
+            if info:
+                item['title'] = info.get('title')
+            video_path = downloader.download_video(item['url'], info=info) if info else None
+
+            if video_path:
+                item.update(status='completed', filename=Path(video_path).name)
+            else:
+                item.update(status='error', message=describe_download_error(downloader.last_error))
+                if is_bot_check(downloader.last_error):
+                    blocked_message = item['message']
+        except Exception as e:
+            item.update(status='error', message=f'Error: {str(e)[:300]}')
+
+    batch['status'] = 'completed'
+
+
+@app.route('/api/download-batch', methods=['POST'])
+def download_batch():
+    """Download several videos into the library from a pasted list of links."""
+    try:
+        data = request.get_json(silent=True) or {}
+        text = data.get('text') or ''
+        if isinstance(data.get('urls'), list):
+            text += '\n' + '\n'.join(str(url) for url in data['urls'])
+
+        urls = extract_urls(str(text))
+        if not urls:
+            return jsonify({'error': 'No links found. Paste one video link per line.'}), 400
+        if len(urls) > Config.MAX_BATCH_URLS:
+            return jsonify({'error': f'That is {len(urls)} links and the limit is {Config.MAX_BATCH_URLS} at a time. '
+                                     'Remove some and send the rest as a second list.'}), 400
+
+        batch_id = uuid.uuid4().hex[:12]
+        batch_status[batch_id] = {
+            'status': 'running',
+            'items': [{'url': url, 'status': 'queued', 'title': None, 'filename': None, 'message': None}
+                      for url in urls],
+        }
+
+        # Start the downloads in the background
+        thread = threading.Thread(target=run_batch, args=(batch_id,))
+        thread.daemon = True
+        thread.start()
+
+        return jsonify({'success': True, 'batch_id': batch_id, 'total': len(urls)})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/batch-status/<batch_id>', methods=['GET'])
+def get_batch_status(batch_id):
+    """Progress of a list started with /api/download-batch, video by video."""
+    batch = batch_status.get(batch_id)
+    if not batch:
+        return jsonify({'error': 'List not found'}), 404
+
+    items = batch['items']
+    return jsonify({
+        'success': True,
+        'status': batch['status'],
+        'total': len(items),
+        'completed': sum(1 for item in items if item['status'] == 'completed'),
+        'failed': sum(1 for item in items if item['status'] == 'error'),
+        'items': items,
+    })
 
 
 @app.route('/api/analyze', methods=['POST'])
@@ -546,20 +664,21 @@ def open_folder():
         return jsonify({'error': str(e)}), 500
 
 
+def wants_download() -> bool:
+    """True when the request asks for the file as a browser download (?download=1)."""
+    return request.args.get('download') in ('1', 'true')
+
+
 @app.route('/api/video/<path:filename>')
 def serve_video(filename):
-    """Serve a video file for playback or download."""
+    """Serve a video file for playback, or save it to the user's computer with ?download=1."""
     try:
-        # Check in downloads folder first
-        video_path = Config.DOWNLOAD_PATH / filename
-        if video_path.exists():
-            return send_file(video_path, as_attachment=False)
-        
-        # Check in videos folder
-        video_path = Config.VIDEO_PATH / filename
-        if video_path.exists():
-            return send_file(video_path, as_attachment=False)
-        
+        # Check in downloads folder first, then the videos folder
+        for folder in (Config.DOWNLOAD_PATH, Config.VIDEO_PATH):
+            video_path = safe_join(str(folder), filename)
+            if video_path and os.path.isfile(video_path):
+                return send_file(video_path, as_attachment=wants_download())
+
         return jsonify({'error': 'Video not found'}), 404
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -956,16 +1075,51 @@ def export_all_clips():
 
 @app.route('/api/clip/<filename>')
 def serve_clip(filename):
-    """Serve a clip file for preview."""
+    """Serve a clip file for preview, or save it to the user's computer with ?download=1."""
     try:
-        clip_path = Config.CLIPS_PATH / filename
-        if not clip_path.exists():
+        clip_path = safe_join(str(Config.CLIPS_PATH), filename)
+        if not clip_path or not os.path.isfile(clip_path):
             return jsonify({'error': 'Clip not found'}), 404
-        
+
         return send_file(
             clip_path,
             mimetype='video/mp4',
-            as_attachment=False
+            as_attachment=wants_download()
+        )
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/clips/zip')
+def download_clips_zip():
+    """Bundle the clips named in repeated ?f= params into one ZIP for saving to the user's computer."""
+    try:
+        filenames = request.args.getlist('f')
+
+        if not filenames:
+            return jsonify({'error': 'No clips selected'}), 400
+
+        clip_paths = []
+        for name in dict.fromkeys(filenames):  # de-duplicate, keep order
+            clip_path = safe_join(str(Config.CLIPS_PATH), name)
+            if clip_path and os.path.isfile(clip_path):
+                clip_paths.append(Path(clip_path))
+
+        if not clip_paths:
+            return jsonify({'error': 'None of the selected clips were found'}), 404
+
+        # Clips are already compressed video, so store them as-is instead of re-compressing
+        archive = tempfile.TemporaryFile()
+        with zipfile.ZipFile(archive, 'w', zipfile.ZIP_STORED) as zf:
+            for clip_path in clip_paths:
+                zf.write(clip_path, arcname=clip_path.name)
+        archive.seek(0)
+
+        return send_file(
+            archive,
+            mimetype='application/zip',
+            as_attachment=True,
+            download_name=f"clips-{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip"
         )
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -999,8 +1153,15 @@ if __name__ == '__main__':
     print(f"   Downloads: {Config.DOWNLOAD_PATH}")
     print(f"   Videos: {Config.VIDEO_PATH}")
     print(f"   Clips: {Config.CLIPS_PATH}")
+    print(f"   Analyses: {Config.ANALYSIS_RESULTS_PATH}")
+    if Config.DATA_DIR:
+        print(f"\nStorage: persistent ({Config.DATA_DIR}) - files survive redeploys")
+    else:
+        print("\nStorage: app folder - on Railway these files are deleted on every redeploy (attach a volume)")
     print("\nAPI Status:")
     print(f"   Anthropic API: {'Configured' if Config.ANTHROPIC_API_KEY else 'Not set'}")
+    print(f"   YouTube cookies: {'Configured' if cookies_configured() else 'Not set (YouTube may block this server with a bot check)'}")
+    print(f"   Downloader: {tooling_summary()}")
     print("\n" + "="*60 + "\n")
     
     # Use PORT from environment (Railway) or default to 5000

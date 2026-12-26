@@ -8,6 +8,24 @@ from dotenv import load_dotenv
 # Load environment variables
 load_dotenv()
 
+
+def _storage_path(env_name: str, folder: str) -> Path:
+    """
+    Resolve one of the app's storage folders.
+
+    With a persistent data folder (Railway volume or DATA_DIR), the default is a subfolder of it,
+    and a relative setting such as DOWNLOAD_PATH=./downloads is placed inside it too. An absolute
+    setting is always used exactly as given.
+    """
+    data_dir = os.getenv('DATA_DIR') or os.getenv('RAILWAY_VOLUME_MOUNT_PATH') or ''
+    configured = os.getenv(env_name)
+    path = Path(configured) if configured else Path(folder)
+
+    if data_dir and not path.is_absolute():
+        path = Path(data_dir) / path
+    return path.resolve()
+
+
 class Config:
     """Application configuration with Windows-specific path handling."""
 
@@ -20,10 +38,22 @@ class Config:
 
     # Paths - using pathlib for cross-platform compatibility
     BASE_DIR = Path(__file__).resolve().parent.parent.parent
-    DOWNLOAD_PATH = Path(os.getenv('DOWNLOAD_PATH', './downloads')).resolve()
-    VIDEO_PATH = Path(os.getenv('VIDEO_PATH', './videos')).resolve()
-    CLIPS_PATH = Path(os.getenv('CLIPS_PATH', './clips')).resolve()
-    TEMP_PATH = Path(os.getenv('TEMP_PATH', './temp')).resolve()
+
+    # Persistent storage: attaching a Railway volume sets RAILWAY_VOLUME_MOUNT_PATH, and
+    # everything the app saves then goes under it so files survive redeploys.
+    # DATA_DIR does the same on any other host. Without either, files stay in the app folder.
+    DATA_DIR = os.getenv('DATA_DIR') or os.getenv('RAILWAY_VOLUME_MOUNT_PATH') or ''
+
+    DOWNLOAD_PATH = _storage_path('DOWNLOAD_PATH', 'downloads')
+    VIDEO_PATH = _storage_path('VIDEO_PATH', 'videos')
+    CLIPS_PATH = _storage_path('CLIPS_PATH', 'clips')
+    TEMP_PATH = _storage_path('TEMP_PATH', 'temp')
+    ANALYSIS_RESULTS_PATH = _storage_path('ANALYSIS_RESULTS_PATH', 'analysis_results')
+
+    # YouTube cookies, for YouTube's "Sign in to confirm you're not a bot" check on servers.
+    # YOUTUBE_COOKIES holds the cookies.txt contents (as-is or base64); YOUTUBE_COOKIES_FILE is a path.
+    YOUTUBE_COOKIES = os.getenv('YOUTUBE_COOKIES', '')
+    YOUTUBE_COOKIES_FILE = os.getenv('YOUTUBE_COOKIES_FILE', '')
 
     # Processing settings
     MAX_CLIP_DURATION = int(os.getenv('MAX_CLIP_DURATION', '60'))
@@ -36,6 +66,7 @@ class Config:
 
     # Batch processing settings
     MAX_PLAYLIST_VIDEOS = int(os.getenv('MAX_PLAYLIST_VIDEOS', '50'))
+    MAX_BATCH_URLS = int(os.getenv('MAX_BATCH_URLS', '25'))  # links per "Download Multiple Videos" list
     BATCH_DOWNLOAD_THREADS = int(os.getenv('BATCH_DOWNLOAD_THREADS', '3'))
 
     @classmethod

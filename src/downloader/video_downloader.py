@@ -18,7 +18,9 @@ from .video_names import VIDEO_EXTENSIONS, claim_name, release_name, video_key
 class VideoDownloader:
     """Download videos from various platforms using yt-dlp."""
 
-    def __init__(self):
+    def __init__(self, allowed_extractors: Optional[list] = None):
+        # Regexes of the yt-dlp extractors to allow; None allows every site yt-dlp supports
+        self._allowed_extractors = allowed_extractors
         self.download_path = Config.DOWNLOAD_PATH
         self.download_path.mkdir(parents=True, exist_ok=True)
         self._has_ffmpeg = shutil.which('ffmpeg') is not None
@@ -51,6 +53,8 @@ class VideoDownloader:
             # video; without this yt-dlp fetches the whole playlist under a single file name
             'noplaylist': True,
         }
+        if self._allowed_extractors:
+            opts['allowed_extractors'] = self._allowed_extractors
         # Enable Node.js runtime for YouTube signature solving if available
         if self._js_runtime:
             opts['js_runtimes'] = {'node': {'path': self._js_runtime}}

@@ -193,7 +193,7 @@ def get_video_info():
         if not is_allowed_url(url):
             return jsonify({'error': UNSUPPORTED_LINK_ERROR}), 400
 
-        downloader = VideoDownloader()
+        downloader = VideoDownloader(allowed_extractors=ALLOWED_EXTRACTORS)
         info = downloader.get_video_info(url)
         
         if not info:
@@ -246,7 +246,7 @@ def download_video():
         
         def download_task():
             try:
-                downloader = VideoDownloader()
+                downloader = VideoDownloader(allowed_extractors=ALLOWED_EXTRACTORS)
                 processing_status[task_id]['message'] = 'Downloading video...'
                 
                 video_path = downloader.download_video(url)
@@ -301,8 +301,12 @@ def extract_urls(text: str) -> list:
 
 # The only sites this server will fetch from. Without this, anyone who can reach the app could
 # make it request any address, including ones inside the hosting network.
-ALLOWED_SITES = ('youtube.com', 'youtu.be', 'youtube-nocookie.com', 'tiktok.com', 'twitch.tv')
-UNSUPPORTED_LINK_ERROR = 'Only YouTube, TikTok and Twitch links are supported.'
+ALLOWED_SITES = ('youtube.com', 'youtu.be', 'youtube-nocookie.com', 'tiktok.com', 'twitch.tv', 'udemy.com')
+UNSUPPORTED_LINK_ERROR = 'Only YouTube, TikTok, Twitch and Udemy links are supported.'
+# The same restriction inside yt-dlp, which leaves out its generic any-website extractor. An
+# allowed link can hand yt-dlp a second link (consent.youtube.com/...?continue=<any address>),
+# and the check on the pasted link never sees that one.
+ALLOWED_EXTRACTORS = ['youtube.*', 'tiktok.*', 'twitch.*', 'udemy.*']
 
 
 def is_allowed_url(url) -> bool:
@@ -328,7 +332,7 @@ def is_youtube_url(url: str) -> bool:
 def run_batch(batch_id: str):
     """Download a batch's videos one after another, recording the outcome of each."""
     batch = batch_status[batch_id]
-    downloader = VideoDownloader()
+    downloader = VideoDownloader(allowed_extractors=ALLOWED_EXTRACTORS)
     # Set once YouTube refuses this server: the rest of the YouTube links would fail the same
     # way, and asking again and again while blocked only makes the block last longer
     blocked_message = None

@@ -6,7 +6,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 import yt_dlp
 
 from ..utils import Config, print_info, print_success, print_error, print_warning
@@ -15,12 +15,29 @@ from .youtube_access import (youtube_cookie_file, is_retryable, find_js_runtime,
 from .video_names import VIDEO_EXTENSIONS, claim_name, release_name, video_key
 
 
+class _CheckedYoutubeDL(yt_dlp.YoutubeDL):
+    """A YoutubeDL that refuses every link failing url_check, including links an extractor hands on."""
+
+    def __init__(self, params: dict, url_check: Callable[[str], bool]):
+        self._url_check = url_check
+        super().__init__(params)
+
+    def extract_info(self, url, *args, **kwargs):
+        # yt-dlp comes back through here for each link one extractor passes to another
+        if not self._url_check(url):
+            raise yt_dlp.utils.DownloadError(f'Unsupported URL: {url}')
+        return super().extract_info(url, *args, **kwargs)
+
+
 class VideoDownloader:
     """Download videos from various platforms using yt-dlp."""
 
-    def __init__(self, allowed_extractors: Optional[list] = None):
+    def __init__(self, allowed_extractors: Optional[list] = None,
+                 url_check: Optional[Callable[[str], bool]] = None):
         # Regexes of the yt-dlp extractors to allow; None allows every site yt-dlp supports
         self._allowed_extractors = allowed_extractors
+        # Called with every link yt-dlp is about to extract; a False refuses it. None allows all
+        self._url_check = url_check
         self.download_path = Config.DOWNLOAD_PATH
         self.download_path.mkdir(parents=True, exist_ok=True)
         self._has_ffmpeg = shutil.which('ffmpeg') is not None
@@ -43,7 +60,8 @@ class VideoDownloader:
             if logger is not None:
                 opts['logger'] = logger
                 opts['verbose'] = True  # so the logger also receives yt-dlp's debug messages
-            with yt_dlp.YoutubeDL(opts) as ydl:
+            with (_CheckedYoutubeDL(opts, self._url_check) if self._url_check
+                  else yt_dlp.YoutubeDL(opts)) as ydl:
                 yield ydl
 
     def _base_ydl_opts(self) -> dict:
